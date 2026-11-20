@@ -1,36 +1,9 @@
 #include "utils_1d.h"
 #include <limits.h>
 
-static inline void update_point(double *next, const double *current,
-                                size_t j, double left, double right,
-                                double alpha, double dx, double *local_err)
-{
-    next[j] = current[j] + alpha * (left - 2.0 * current[j] + right);
-    *local_err += dx * fabs(next[j] - current[j]);
-}
-
-enum { SIDE_LEFT = 0, SIDE_RIGHT = 1 };
-enum { TAG_LEFT = 10, TAG_RIGHT = 11 };
-
-static inline void post_next_boundary(
-    int side, size_t next_step, double value, int rank,
-    MPI_Comm comm, double out_value[2][2], MPI_Request out_req[2][2])
-{
-    if (next_step >= ITER)
-        return;
-
-    int slot = (int)(next_step % 2);
-
-
-    MPI_Wait(&out_req[side][slot], MPI_STATUS_IGNORE);
-    out_value[side][slot] = value;
-
-    int peer = side == SIDE_LEFT ? rank - 1 : rank + 1;
-    int tag = side == SIDE_LEFT ? TAG_LEFT : TAG_RIGHT;
-
-    MPI_Isend(&out_value[side][slot], 1, MPI_DOUBLE,
-              peer, tag, comm, &out_req[side][slot]);
-}
+#ifndef HEAT_TIME_BLOCK
+#define HEAT_TIME_BLOCK 64
+#endif
 
 int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
 {
@@ -38,227 +11,175 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
     MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
     MPI_Comm_size(MPI_COMM_WORLD, &world_size);
 
-    if (num_pts == 0 || num_pts >= (size_t)INT_MAX)
+    if (num_pts == 0 || num_pts >= (size_t)INT_MAX || world_size < 1)
         return -1;
 
-    double dx = 1.0 / (num_pts + 1);
-    double dt = 0.5 * dx * dx;
-    double alpha = dt / (dx * dx);
+    const double dx = 1.0 / (num_pts + 1);
+    const double dt = 0.5 * dx * dx;
+    const double alpha = dt / (dx * dx);
 
-    size_t q = num_pts / (size_t)world_size;
-    size_t s = num_pts % (size_t)world_size;
-    size_t r = (size_t)world_rank;
-    size_t local_n = q + (r < s);
-    size_t begin = 1 + r * q + (r < s ? r : s);
-    size_t end = begin + local_n;
+    const size_t q = num_pts / (size_t)world_size;
+    const size_t rem = num_pts % (size_t)world_size;
+    const size_t wr = (size_t)world_rank;
+    const size_t local_n = q + (wr < rem);
+    const size_t begin = 1 + wr * q + (wr < rem ? wr : rem);
 
-    MPI_Comm work_comm = MPI_COMM_NULL;
-    MPI_Comm_split(MPI_COMM_WORLD, local_n > 0 ? 1 : MPI_UNDEFINED,
-                   world_rank, &work_comm);
-
-    if (work_comm == MPI_COMM_NULL)
+    MPI_Comm comm = MPI_COMM_NULL;
+    MPI_Comm_split(MPI_COMM_WORLD, local_n ? 1 : MPI_UNDEFINED,
+                   world_rank, &comm);
+    if (comm == MPI_COMM_NULL)
         return 0;
 
     int rank, active;
-    MPI_Comm_rank(work_comm, &rank);
-    MPI_Comm_size(work_comm, &active);
+    MPI_Comm_rank(comm, &rank);
+    MPI_Comm_size(comm, &active);
 
-    double *aux = malloc((num_pts + 2) * sizeof(*aux));
-    int *counts = NULL;
-    int *displs = NULL;
+    size_t depth_max = HEAT_TIME_BLOCK > 0 ? (size_t)HEAT_TIME_BLOCK : 1;
+    size_t smallest = num_pts / (size_t)active;
+    if (depth_max > smallest)
+        depth_max = smallest;
+    if (depth_max > ITER)
+        depth_max = ITER;
+    if (depth_max == 0)
+        depth_max = 1;
 
+    const size_t base = depth_max;
+    const size_t len = local_n + 2 * base;
+    double *buf0 = malloc(len * sizeof(double));
+    double *buf1 = malloc(len * sizeof(double));
+    int *counts = NULL, *displs = NULL;
     if (rank == 0) {
         counts = malloc((size_t)active * sizeof(*counts));
         displs = malloc((size_t)active * sizeof(*displs));
     }
 
-    int local_ok = aux != NULL &&
-                   (rank != 0 || (counts != NULL && displs != NULL));
+    int ok = buf0 != NULL && buf1 != NULL &&
+             (rank != 0 || (counts != NULL && displs != NULL));
     int all_ok = 0;
-    MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, work_comm);
+    MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
     if (!all_ok) {
-        free(aux);
+        free(buf0);
+        free(buf1);
         free(counts);
         free(displs);
-        MPI_Comm_free(&work_comm);
+        MPI_Comm_free(&comm);
         return -1;
     }
 
-    // quattro catene di accumulo indipendenti per l'errore
+    memcpy(buf0 + base, heat_array + begin, local_n * sizeof(double));
+    double *curr = buf0;
+    double *next = buf1;
     double e0 = 0.0, e1 = 0.0, e2 = 0.0, e3 = 0.0;
-    heat_array[0] = 0.0;
-    heat_array[num_pts + 1] = 0.0;
 
-    double out_value[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
-    MPI_Request out_req[2][2] = {
-        {MPI_REQUEST_NULL, MPI_REQUEST_NULL},
-        {MPI_REQUEST_NULL, MPI_REQUEST_NULL}
-    };
+    enum { TAG_TO_LEFT = 10, TAG_TO_RIGHT = 11 };
 
-    const size_t CHUNK = 256;
+    for (size_t done = 0; done < ITER; ) {
+        size_t h = depth_max;
+        if (h > ITER - done)
+            h = ITER - done;
 
-    for (size_t step = 0; step < ITER; ++step) {
-        double left_value = 0.0, right_value = 0.0;
-        MPI_Request recv_req[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
 
-        int left_ready = (rank == 0);
-        int right_ready = (rank == active - 1);
-        int left_done = 0;
-        int right_done = 0;
-
-        if (rank > 0)
-            MPI_Irecv(&left_value, 1, MPI_DOUBLE, rank - 1,
-                      TAG_RIGHT, work_comm, &recv_req[SIDE_LEFT]);
-        if (rank + 1 < active)
-            MPI_Irecv(&right_value, 1, MPI_DOUBLE, rank + 1,
-                      TAG_LEFT, work_comm, &recv_req[SIDE_RIGHT]);
-
-        if (step == 0) {
-            if (rank > 0)
-                post_next_boundary(SIDE_LEFT, 0, heat_array[begin],
-                                   rank, work_comm, out_value, out_req);
-            if (rank + 1 < active)
-                post_next_boundary(SIDE_RIGHT, 0, heat_array[end - 1],
-                                   rank, work_comm, out_value, out_req);
+        MPI_Request requests[4];
+        int nr = 0;
+        if (rank > 0) {
+            MPI_Irecv(curr + base - h, (int)h, MPI_DOUBLE,
+                      rank - 1, TAG_TO_RIGHT, comm, &requests[nr++]);
+            MPI_Isend(curr + base, (int)h, MPI_DOUBLE,
+                      rank - 1, TAG_TO_LEFT, comm, &requests[nr++]);
         }
-
-        if (local_n > 1) {
-            if (left_ready) {
-                update_point(aux, heat_array, begin, 0.0,
-                             heat_array[begin + 1], alpha, dx, &e0);
-                left_done = 1;
-            }
-            if (right_ready) {
-                update_point(aux, heat_array, end - 1,
-                             heat_array[end - 2], 0.0, alpha, dx, &e0);
-                right_done = 1;
-            }
-        } else if (left_ready && right_ready) {
-            update_point(aux, heat_array, begin, 0.0, 0.0,
-                         alpha, dx, &e0);
-            left_done = right_done = 1;
+        if (rank + 1 < active) {
+            MPI_Irecv(curr + base + local_n, (int)h, MPI_DOUBLE,
+                      rank + 1, TAG_TO_LEFT, comm, &requests[nr++]);
+            MPI_Isend(curr + base + local_n - h, (int)h, MPI_DOUBLE,
+                      rank + 1, TAG_TO_RIGHT, comm, &requests[nr++]);
         }
+        if (nr)
+            MPI_Waitall(nr, requests, MPI_STATUSES_IGNORE);
 
-        size_t j = begin + 1;
-        size_t interior_end = local_n > 1 ? end - 1 : begin + 1;
+        if (rank == 0)
+            curr[base - 1] = 0.0;
+        if (rank == active - 1)
+            curr[base + local_n] = 0.0;
 
-        while (j < interior_end || !left_done || !right_done) {
-            if (!left_ready || !right_ready) {
-                int nfinished = 0;
-                int indices[2] = {-1, -1};
+        for (size_t s = 0; s < h; ++s) {
+            const size_t extra = h - s - 1;
+            const double *restrict src = curr;
+            double *restrict dst = next;
 
-                if (j < interior_end)
-                    MPI_Testsome(2, recv_req, &nfinished,
-                                 indices, MPI_STATUSES_IGNORE);
-                else
-                    MPI_Waitsome(2, recv_req, &nfinished,
-                                 indices, MPI_STATUSES_IGNORE);
-
-                if (nfinished != MPI_UNDEFINED) {
-                    for (int i = 0; i < nfinished; ++i) {
-                        if (indices[i] == SIDE_LEFT)
-                            left_ready = 1;
-                        else if (indices[i] == SIDE_RIGHT)
-                            right_ready = 1;
-                    }
+            if (rank > 0) {
+                for (size_t j = base - extra; j < base; ++j) {
+                    dst[j] = src[j] + alpha *
+                            (src[j - 1] - 2.0 * src[j] + src[j + 1]);
                 }
             }
 
-            if (local_n == 1) {
-                if (!left_done && left_ready && right_ready) {
-                    double left = rank == 0 ? 0.0 : left_value;
-                    double right = rank == active - 1 ? 0.0 : right_value;
-                    update_point(aux, heat_array, begin, left, right,
-                                 alpha, dx, &e0);
-                    left_done = right_done = 1;
-                    if (rank > 0)
-                        post_next_boundary(SIDE_LEFT, step + 1, aux[begin],
-                                           rank, work_comm, out_value, out_req);
-                    if (rank + 1 < active)
-                        post_next_boundary(SIDE_RIGHT, step + 1, aux[begin],
-                                           rank, work_comm, out_value, out_req);
-                }
-            } else {
-                if (left_ready && !left_done) {
-                    update_point(aux, heat_array, begin,
-                                 left_value, heat_array[begin + 1],
-                                 alpha, dx, &e0);
-                    left_done = 1;
-                    post_next_boundary(SIDE_LEFT, step + 1, aux[begin],
-                                       rank, work_comm, out_value, out_req);
-                }
-                if (right_ready && !right_done) {
-                    update_point(aux, heat_array, end - 1,
-                                 heat_array[end - 2], right_value,
-                                 alpha, dx, &e0);
-                    right_done = 1;
-                    post_next_boundary(SIDE_RIGHT, step + 1, aux[end - 1],
-                                       rank, work_comm, out_value, out_req);
-                }
-            }
-
-            size_t stop = interior_end;
-            if (j < interior_end && interior_end - j > CHUNK)
-                stop = j + CHUNK;
-
+            const size_t stop = base + local_n;
+            size_t j = base;
             for (; stop - j >= 4; j += 4) {
-                double n0 = heat_array[j] + alpha *
-                    (heat_array[j - 1] - 2.0 * heat_array[j]
-                     + heat_array[j + 1]);
-                double n1 = heat_array[j + 1] + alpha *
-                    (heat_array[j] - 2.0 * heat_array[j + 1]
-                     + heat_array[j + 2]);
-                double n2 = heat_array[j + 2] + alpha *
-                    (heat_array[j + 1] - 2.0 * heat_array[j + 2]
-                     + heat_array[j + 3]);
-                double n3 = heat_array[j + 3] + alpha *
-                    (heat_array[j + 2] - 2.0 * heat_array[j + 3]
-                     + heat_array[j + 4]);
-
-                aux[j] = n0;
-                aux[j + 1] = n1;
-                aux[j + 2] = n2;
-                aux[j + 3] = n3;
-
-                e0 += dx * fabs(n0 - heat_array[j]);
-                e1 += dx * fabs(n1 - heat_array[j + 1]);
-                e2 += dx * fabs(n2 - heat_array[j + 2]);
-                e3 += dx * fabs(n3 - heat_array[j + 3]);
+                const double a0 = src[j];
+                const double a1 = src[j + 1];
+                const double a2 = src[j + 2];
+                const double a3 = src[j + 3];
+                const double n0 = a0 + alpha * (src[j - 1] - 2.0 * a0 + a1);
+                const double n1 = a1 + alpha * (a0 - 2.0 * a1 + a2);
+                const double n2 = a2 + alpha * (a1 - 2.0 * a2 + a3);
+                const double n3 = a3 + alpha * (a2 - 2.0 * a3 + src[j + 4]);
+                dst[j]     = n0;
+                dst[j + 1] = n1;
+                dst[j + 2] = n2;
+                dst[j + 3] = n3;
+                e0 += dx * fabs(n0 - a0);
+                e1 += dx * fabs(n1 - a1);
+                e2 += dx * fabs(n2 - a2);
+                e3 += dx * fabs(n3 - a3);
+            }
+            for (; j < stop; ++j) {
+                const double old = src[j];
+                const double val = old + alpha *
+                    (src[j - 1] - 2.0 * old + src[j + 1]);
+                dst[j] = val;
+                e0 += dx * fabs(val - old);
             }
 
-            for (; j < stop; ++j)
-                update_point(aux, heat_array, j,
-                             heat_array[j - 1], heat_array[j + 1],
-                             alpha, dx, &e0);
+            if (rank + 1 < active) {
+                for (size_t j = stop; j < stop + extra; ++j) {
+                    dst[j] = src[j] + alpha *
+                            (src[j - 1] - 2.0 * src[j] + src[j + 1]);
+                }
+            }
+
+            if (rank == 0)
+                dst[base - 1] = 0.0;
+            if (rank == active - 1)
+                dst[stop] = 0.0;
+
+            double *tmp = curr;
+            curr = next;
+            next = tmp;
         }
-
-        for (size_t k = begin; k < end; ++k)
-            heat_array[k] = aux[k];
+        done += h;
     }
-
-    for (int side = 0; side < 2; ++side)
-        for (int slot = 0; slot < 2; ++slot)
-            MPI_Wait(&out_req[side][slot], MPI_STATUS_IGNORE);
 
     if (rank == 0) {
         for (int k = 0; k < active; ++k) {
-            size_t kr = (size_t)k;
-            counts[k] = (int)(q + (kr < s));
-            displs[k] = (int)(1 + kr * q + (kr < s ? kr : s));
+            const size_t kr = (size_t)k;
+            counts[k] = (int)(q + (kr < rem));
+            displs[k] = (int)(1 + kr * q + (kr < rem ? kr : rem));
         }
+        heat_array[0] = 0.0;
+        heat_array[num_pts + 1] = 0.0;
     }
+    MPI_Gatherv(curr + base, (int)local_n, MPI_DOUBLE,
+                heat_array, counts, displs, MPI_DOUBLE, 0, comm);
 
-    MPI_Gatherv(rank == 0 ? MPI_IN_PLACE : &heat_array[begin],
-                (int)local_n, MPI_DOUBLE,
-                heat_array, counts, displs, MPI_DOUBLE, 0, work_comm);
-
-    double local_err = (e0 + e1) + (e2 + e3);
+    const double local_err = (e0 + e1) + (e2 + e3);
     MPI_Reduce(&local_err, rank == 0 ? err : NULL,
-               1, MPI_DOUBLE, MPI_SUM, 0, work_comm);
+               1, MPI_DOUBLE, MPI_SUM, 0, comm);
 
-    free(aux);
+    free(buf0);
+    free(buf1);
     free(counts);
     free(displs);
-    MPI_Comm_free(&work_comm);
+    MPI_Comm_free(&comm);
     return 0;
 }
