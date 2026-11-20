@@ -12,12 +12,6 @@ static inline void update_point(double *next, const double *current,
 enum { SIDE_LEFT = 0, SIDE_RIGHT = 1 };
 enum { TAG_LEFT = 10, TAG_RIGHT = 11 };
 
-/*
- * Pubblica il valore del confine per l'iterazione 'next_step'.
- * Due slot per lato consentono a un invio di restare pendente
- * mentre viene preparato quello del passo temporale successivo.
- * Non inviamo lo stato finale: nessun rank lo riceverebbe.
- */
 static inline void post_next_boundary(
     int side, size_t next_step, double value, int rank,
     MPI_Comm comm, double out_value[2][2], MPI_Request out_req[2][2])
@@ -27,8 +21,7 @@ static inline void post_next_boundary(
 
     int slot = (int)(next_step % 2);
 
-    /* Il buffer non si puo' riutilizzare finche' l'invio precedente
-       che lo utilizzava non e' concluso. */
+
     MPI_Wait(&out_req[side][slot], MPI_STATUS_IGNORE);
     out_value[side][slot] = value;
 
@@ -91,20 +84,17 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
         return -1;
     }
 
-    double local_err = 0.0;
+    // quattro catene di accumulo indipendenti per l'errore
+    double e0 = 0.0, e1 = 0.0, e2 = 0.0, e3 = 0.0;
     heat_array[0] = 0.0;
     heat_array[num_pts + 1] = 0.0;
 
-    /* Due valori scalari per lato: MPI_Isend non legge dagli array
-       che sovrascriviamo alla fine di ogni iterazione. */
     double out_value[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
     MPI_Request out_req[2][2] = {
         {MPI_REQUEST_NULL, MPI_REQUEST_NULL},
         {MPI_REQUEST_NULL, MPI_REQUEST_NULL}
     };
 
-    /* Granularita' del calcolo interno tra due controlli MPI.
-       Questo parametro influenza l'overhead del polling. */
     const size_t CHUNK = 256;
 
     for (size_t step = 0; step < ITER; ++step) {
@@ -116,7 +106,6 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
         int left_done = 0;
         int right_done = 0;
 
-        /* Ogni ricezione riguarda la temperatura del passo 'step'. */
         if (rank > 0)
             MPI_Irecv(&left_value, 1, MPI_DOUBLE, rank - 1,
                       TAG_RIGHT, work_comm, &recv_req[SIDE_LEFT]);
@@ -124,8 +113,6 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
             MPI_Irecv(&right_value, 1, MPI_DOUBLE, rank + 1,
                       TAG_LEFT, work_comm, &recv_req[SIDE_RIGHT]);
 
-        /* Solo alla prima iterazione si invia esplicitamente lo stato 0.
-           Gli stati successivi vengono inviati appena calcolati. */
         if (step == 0) {
             if (rank > 0)
                 post_next_boundary(SIDE_LEFT, 0, heat_array[begin],
@@ -135,22 +122,20 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
                                    rank, work_comm, out_value, out_req);
         }
 
-        /* Confini fisici: si possono calcolare senza ricevere messaggi. */
         if (local_n > 1) {
             if (left_ready) {
                 update_point(aux, heat_array, begin, 0.0,
-                             heat_array[begin + 1], alpha, dx, &local_err);
+                             heat_array[begin + 1], alpha, dx, &e0);
                 left_done = 1;
             }
             if (right_ready) {
                 update_point(aux, heat_array, end - 1,
-                             heat_array[end - 2], 0.0, alpha, dx, &local_err);
+                             heat_array[end - 2], 0.0, alpha, dx, &e0);
                 right_done = 1;
             }
         } else if (left_ready && right_ready) {
-            /* Un solo punto e un solo rank attivo. */
             update_point(aux, heat_array, begin, 0.0, 0.0,
-                         alpha, dx, &local_err);
+                         alpha, dx, &e0);
             left_done = right_done = 1;
         }
 
@@ -158,8 +143,6 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
         size_t interior_end = local_n > 1 ? end - 1 : begin + 1;
 
         while (j < interior_end || !left_done || !right_done) {
-            /* Se resta calcolo indipendente, controllo senza bloccare.
-               Se e' finito, aspetto almeno una ricezione mancante. */
             if (!left_ready || !right_ready) {
                 int nfinished = 0;
                 int indices[2] = {-1, -1};
@@ -181,13 +164,12 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
                 }
             }
 
-            /* Un blocco di un punto richiede entrambi i lati insieme. */
             if (local_n == 1) {
                 if (!left_done && left_ready && right_ready) {
                     double left = rank == 0 ? 0.0 : left_value;
                     double right = rank == active - 1 ? 0.0 : right_value;
                     update_point(aux, heat_array, begin, left, right,
-                                 alpha, dx, &local_err);
+                                 alpha, dx, &e0);
                     left_done = right_done = 1;
                     if (rank > 0)
                         post_next_boundary(SIDE_LEFT, step + 1, aux[begin],
@@ -197,11 +179,10 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
                                            rank, work_comm, out_value, out_req);
                 }
             } else {
-                /* Ogni lato viene aggiornato e inviato autonomamente. */
                 if (left_ready && !left_done) {
                     update_point(aux, heat_array, begin,
                                  left_value, heat_array[begin + 1],
-                                 alpha, dx, &local_err);
+                                 alpha, dx, &e0);
                     left_done = 1;
                     post_next_boundary(SIDE_LEFT, step + 1, aux[begin],
                                        rank, work_comm, out_value, out_req);
@@ -209,32 +190,52 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
                 if (right_ready && !right_done) {
                     update_point(aux, heat_array, end - 1,
                                  heat_array[end - 2], right_value,
-                                 alpha, dx, &local_err);
+                                 alpha, dx, &e0);
                     right_done = 1;
                     post_next_boundary(SIDE_RIGHT, step + 1, aux[end - 1],
                                        rank, work_comm, out_value, out_req);
                 }
             }
 
-            /* Solo dopo aver servito i confini gia' pronti, calcola
-               un piccolo gruppo di punti interni. */
             size_t stop = interior_end;
             if (j < interior_end && interior_end - j > CHUNK)
                 stop = j + CHUNK;
+
+            for (; stop - j >= 4; j += 4) {
+                double n0 = heat_array[j] + alpha *
+                    (heat_array[j - 1] - 2.0 * heat_array[j]
+                     + heat_array[j + 1]);
+                double n1 = heat_array[j + 1] + alpha *
+                    (heat_array[j] - 2.0 * heat_array[j + 1]
+                     + heat_array[j + 2]);
+                double n2 = heat_array[j + 2] + alpha *
+                    (heat_array[j + 1] - 2.0 * heat_array[j + 2]
+                     + heat_array[j + 3]);
+                double n3 = heat_array[j + 3] + alpha *
+                    (heat_array[j + 2] - 2.0 * heat_array[j + 3]
+                     + heat_array[j + 4]);
+
+                aux[j] = n0;
+                aux[j + 1] = n1;
+                aux[j + 2] = n2;
+                aux[j + 3] = n3;
+
+                e0 += dx * fabs(n0 - heat_array[j]);
+                e1 += dx * fabs(n1 - heat_array[j + 1]);
+                e2 += dx * fabs(n2 - heat_array[j + 2]);
+                e3 += dx * fabs(n3 - heat_array[j + 3]);
+            }
+
             for (; j < stop; ++j)
                 update_point(aux, heat_array, j,
                              heat_array[j - 1], heat_array[j + 1],
-                             alpha, dx, &local_err);
+                             alpha, dx, &e0);
         }
 
-        /* Nessun invio legge heat_array: i valori inviati sono scalari.
-           Le due ricezioni del passo corrente sono gia' concluse. */
         for (size_t k = begin; k < end; ++k)
             heat_array[k] = aux[k];
     }
 
-    /* Gli ultimi invii utili riguardano lo stato ITER-1.
-       Quelli per lo stato ITER non vengono mai pubblicati. */
     for (int side = 0; side < 2; ++side)
         for (int slot = 0; slot < 2; ++slot)
             MPI_Wait(&out_req[side][slot], MPI_STATUS_IGNORE);
@@ -251,6 +252,7 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
                 (int)local_n, MPI_DOUBLE,
                 heat_array, counts, displs, MPI_DOUBLE, 0, work_comm);
 
+    double local_err = (e0 + e1) + (e2 + e3);
     MPI_Reduce(&local_err, rank == 0 ? err : NULL,
                1, MPI_DOUBLE, MPI_SUM, 0, work_comm);
 
