@@ -2,7 +2,7 @@
 #include <limits.h>
 
 #ifndef HEAT_TIME_BLOCK
-#define HEAT_TIME_BLOCK 64
+#define HEAT_TIME_BLOCK 128
 #endif
 
 int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
@@ -15,8 +15,6 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
         return -1;
 
     const double dx = 1.0 / (num_pts + 1);
-    const double dt = 0.5 * dx * dx;
-    const double alpha = dt / (dx * dx);
 
     const size_t q = num_pts / (size_t)world_size;
     const size_t rem = num_pts % (size_t)world_size;
@@ -78,7 +76,6 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
         if (h > ITER - done)
             h = ITER - done;
 
-
         MPI_Request requests[4];
         int nr = 0;
         if (rank > 0) {
@@ -108,8 +105,7 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
 
             if (rank > 0) {
                 for (size_t j = base - extra; j < base; ++j) {
-                    dst[j] = src[j] + alpha *
-                            (src[j - 1] - 2.0 * src[j] + src[j + 1]);
+                    dst[j] = 0.5 * (src[j - 1] + src[j + 1]);
                 }
             }
 
@@ -120,10 +116,10 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
                 const double a1 = src[j + 1];
                 const double a2 = src[j + 2];
                 const double a3 = src[j + 3];
-                const double n0 = a0 + alpha * (src[j - 1] - 2.0 * a0 + a1);
-                const double n1 = a1 + alpha * (a0 - 2.0 * a1 + a2);
-                const double n2 = a2 + alpha * (a1 - 2.0 * a2 + a3);
-                const double n3 = a3 + alpha * (a2 - 2.0 * a3 + src[j + 4]);
+                const double n0 = 0.5 * (src[j - 1] + a1);
+                const double n1 = 0.5 * (a0 + a2);
+                const double n2 = 0.5 * (a1 + a3);
+                const double n3 = 0.5 * (a2 + src[j + 4]);
                 dst[j]     = n0;
                 dst[j + 1] = n1;
                 dst[j + 2] = n2;
@@ -135,16 +131,14 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
             }
             for (; j < stop; ++j) {
                 const double old = src[j];
-                const double val = old + alpha *
-                    (src[j - 1] - 2.0 * old + src[j + 1]);
+                const double val = 0.5 * (src[j - 1] + src[j + 1]);
                 dst[j] = val;
                 e0 += dx * fabs(val - old);
             }
 
             if (rank + 1 < active) {
                 for (size_t j = stop; j < stop + extra; ++j) {
-                    dst[j] = src[j] + alpha *
-                            (src[j - 1] - 2.0 * src[j] + src[j + 1]);
+                    dst[j] = 0.5 * (src[j - 1] + src[j + 1]);
                 }
             }
 
