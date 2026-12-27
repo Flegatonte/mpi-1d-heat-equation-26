@@ -1,65 +1,99 @@
-# PlumJuice Heat Equation Challenge
+**MPI 1D Heat Equation Solver**
 
-**Graded submission deadline: 13 November 2026 (13/11/2026).**
+*Communication-avoiding stencil computation in distributed memory.*
 
-This exercise models how heat spreads along a one-dimensional object, such as a
-thin rod. Imagine that different points along the rod start at different
-temperatures: over time, heat flows from hotter regions toward colder ones.
-The heat equation describes this evolution. In the program, the rod is
-represented by a sequence of points, and each time step updates a point's
-temperature using its current temperature and those of its immediate neighbors.
-The goal is to compute the temperature distribution after the prescribed number
-of time steps. Using MPI, you will share this work across processes, exchanging
-the neighboring temperatures needed at the boundaries between their portions
-of the rod.
+A C/MPI implementation of an explicit one-dimensional heat equation solver, developed for a graduate-level parallel computing assignment. The main optimization is temporal blocking: exchanging a wider halo allows each process to advance several time steps locally before communicating again.
 
-This challenge has been kindly prepared by the amazing people at [PlumJuice](https://plum-juice-project.github.io/plum-io/) for one of their hackathons. Your goal is to implement the required logic inside `student.c` without touching the protected parts of the project.
+**C · MPI · Distributed memory · Stencil computation · Temporal blocking**
 
-## File Constraints
-- Do **not** modify any file under `tests/**/input` or `tests/**/output`.
-- Do **not** edit `Makefile`, `src/main.c`, or `src/utils_1d.h`.
-- You may change `student.c` and `student.mk`.
+---
 
-Any deviation from these rules will invalidate your submission, so please double-check before committing changes.
+**Problem formulation**
 
-## MPI Notes
-`src/main.c` initializes and finalizes MPI and calls `heat_eqn_solver_1d` from `student.c` on every rank. Each rank initially receives the full temperature array. Implement your parallel solver while preserving the explicit finite difference scheme; return the final array and cumulative error on rank 0. Return 0 on success, -1 on failure.
+The solver evolves an initial temperature distribution over 20,000 iterations on a one-dimensional grid. The prescribed update for each interior point is:
 
-You may add any includes and helper functions to `student.c`. Keep the public function signature declared in `src/utils_1d.h`. The starting implementation runs the sequential algorithm independently on every rank.
-
-## Build, Clean, and Test
-From the repository root you can use the provided make targets:
-
-```sh
-make        # build ex01.app
-make test   # run the bundled regression tests
-```
-To clean the working directory of any build file, you can run
-
-```sh
-make clean  # remove the executable and object files
+```text
+u[i] at t+1 = 0.5 * (u[i-1] at t + u[i+1] at t)
 ```
 
-The grader builds your `student.c` implementation using your `student.mk` settings; protected files must stay untouched.
+The two physical boundaries remain fixed at zero. The solver must return the final distribution and the accumulated, spatially weighted absolute change across time steps to rank 0.
 
-## Custom build settings
+**Parallel implementation**
 
-Edit `student.mk` to customize the build without changing the protected `Makefile`. For example:
+The implementation in [student.c](student.c) partitions the interior grid into contiguous, approximately equal-sized subdomains.
 
-```make
-CFLAGS += -O3
-CPPFLAGS += -DMY_OPTION=1
-# LDLIBS += -lmy_library
+```text
+Rank 0           Rank 1           Rank 2
+[local points]   [local points]   [local points]
+          <----->          <----->
+           halos            halos
+
+Each rank:
+  exchange h boundary points
+  advance h time steps on a shrinking halo
+  repeat
+                 |
+                 v
+       gather final distribution
+       reduce cumulative error
 ```
 
-Available settings are `CC`, `CPPFLAGS`, `CFLAGS`, `LDFLAGS`, and `LDLIBS`. Use `+=` to extend the defaults or `=` to replace them. Command-line settings take precedence, for example `make CFLAGS="-O2 -Wall"`. Changes to `student.mk` automatically rebuild the programs; after changing only command-line settings, run `make clean` before rebuilding. The grader uses the submitted `student.mk` too.
+| Technique | Implementation |
+| :--- | :--- |
+| Domain decomposition | Quotient/remainder partitioning balances grid points across ranks. An active communicator excludes ranks without interior points. |
+| Halo exchange | Non-blocking `MPI_Irecv` and `MPI_Isend` exchange boundary data with adjacent ranks; `MPI_Waitall` completes communication before the stencil update. |
+| Temporal blocking | A configurable block depth permits multiple local time steps per halo exchange. Extra halo computation shrinks by one point per step. |
+| Double buffering | Two reusable local arrays preserve the previous time step while writing the next. |
+| Compute kernel | Four-way manual loop unrolling and separate error accumulators reduce loop and accumulation dependencies. |
+| Result assembly | `MPI_Gatherv` reconstructs unequal-sized subdomains; `MPI_Reduce` combines the local error sums. |
+| Allocation checks | A collective check handles local allocation failures consistently inside the active communicator. |
 
-The Makefile always supplies `-DUSE_MPI -Isrc`, including when `CPPFLAGS` is replaced. The default optimization level is `-O2`.
+The default temporal block depth is 128, bounded by the smallest active subdomain and the remaining number of iterations.
 
-## Local smoke tests
+**Performance considerations**
 
-`make test` checks output correctness using Python 3. Run `make test FULL=1`
-to check all supplied fixtures. MPI tests default to four ranks; override the
-launcher with, for example, `MPIEXEC="mpirun -np 2" make test`.
-Set `TEST_TIMEOUT` to change the per-run timeout (default: 300 seconds).
-These checks do not verify parallelism or prevent hardcoded answers.
+A one-step stencil normally requires a halo exchange at each iteration. With a block depth of h, the implementation performs approximately ceil(T/h) exchanges instead of T, while exchanging wider halos and recomputing some neighboring points. The benefit depends on latency, bandwidth, rank count and subdomain size.
+
+The approach reduces communication frequency, not necessarily total communication volume. The non-blocking operations are completed before computation; communication/computation overlap is not claimed. The supplied driver also reads the full initial grid on every rank, so distributed input loading is outside the scope of this implementation.
+
+**Build and run**
+
+Requirements: a C compiler with MPI support (e.g. Open MPI or MPICH), Make and Python 3 for the supplied tests.
+
+```bash
+make
+make test
+make test FULL=1
+MPIEXEC="mpirun -np 2" make test
+```
+
+The executable accepts the number of interior points, input path and output path:
+
+```bash
+mpirun -np 4 ./ex01.app <num_pts> <input_file> <output_file>
+```
+
+To explore the communication/computation trade-off, rebuild with a different temporal block size:
+
+```bash
+make clean
+make CPPFLAGS="-DHEAT_TIME_BLOCK=32"
+```
+
+The supplied Makefile defaults to `-O2`; additional build options can be set in [student.mk](student.mk). Use `make clean` before rebuilding with different command-line flags.
+
+**Validation and benchmarking**
+
+The provided regression suite compares the numerical output against supplied fixtures. Test several rank counts, including non-divisible domain sizes, before measuring performance. The driver reports elapsed solver time using the maximum across MPI ranks.
+
+For a reproducible scaling study, compare identical inputs and compiler settings across rank counts and report hardware, MPI implementation, block depth, wall-clock time, speedup and parallel efficiency. The current README documents the algorithm and benchmark procedure; it does not assert an unverified speedup or independently validated test result.
+
+**Academic context and attribution**
+
+Student implementation: **Gloria Fiammengo** · MSc Computer Science, Sapienza University of Rome · 2026.
+
+The original assignment is the **PlumJuice Heat Equation Challenge**, prepared by [PlumJuice](https://plum-juice-project.github.io/plum-io/) for a hackathon and adapted for coursework.
+
+The assignment permits changes to `student.c` and `student.mk` only. The supplied driver, header, Makefile, test fixtures and expected outputs remain part of the teaching framework.
+
+**License:** [MIT License](LICENSE) — Copyright (c) 2025 PlumJuice. The original copyright and permission notice are retained. The educational scaffold is not presented as the student's original work.
